@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+
+# 数据和输出文件（过大）
+*.osm
+*.dxf
+*.dwl
+*.dwl2
+
+# IDE
+.vscode/
+.idea/
+.cursor/

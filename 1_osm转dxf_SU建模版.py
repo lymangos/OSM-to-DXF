@@ -1,17 +1,15 @@
 """
 OSM → DXF (SketchUp 建模用)
 ============================
-4 图层，BO 命令友好，拓扑干净。
+3 图层，拓扑干净，BO 友好。
 
-  ROAD     — 道路边界（所有道路 buffer→union→提取边界，无断线）
-  SITE     — 场地地块（居住/商业/工业等用地）
-  BUILDING — 建筑体块（闭合轮廓 + 实心填充 + 高度标注）
-  MOUNTAIN — 山体形状（林地/自然植被）
+  ROAD     — 道路边界（buffer→union→提取边界，过滤碎片）
+  BUILDING — 建筑体块（与道路做 difference，不相交）
+  MOUNTAIN — 山体形状（与道路做 difference，不相交）
 
 WGS84 (EPSG:4326) → EPSG:32650 (UTM 50N)
 
-输出:
-  2_SU建模底图.dxf
+输出: 2_SU建模底图.dxf
 """
 
 import xml.etree.ElementTree as ET
@@ -19,17 +17,22 @@ from collections import defaultdict
 
 import ezdxf
 from pyproj import Transformer
-from shapely.geometry import LineString, Polygon, MultiPolygon
+from shapely.geometry import LineString, Polygon
 from shapely.ops import unary_union
 from shapely.validation import make_valid
 
 # ======================== 配置 ========================
 
 OSM_FILE = r"C:\Users\lymangos\Desktop\周边\转塘地块.osm"
-OUT_DXF = r"C:\Users\lymangos\Desktop\周边\2_SU建模底图.dxf"
+OUT_DXF = r"C:\Users\lymangos\Desktop\周边\4_SU建模底图_v4.dxf"
 
 LEVELS_TO_HEIGHT = 3.0
 LANE_WIDTH = 3.5
+MIN_ROAD_RING_AREA = 50.0    # 道路边界环最小面积（m²），小于此值视为碎片
+MIN_BUILDING_AREA = 4.0      # 裁剪后建筑最小面积（m²）
+MIN_MOUNTAIN_AREA = 100.0    # 裁剪后山体最小面积（m²）
+BUILDING_SETBACK = 9.0       # 建筑与道路的退让距离（m）
+MOUNTAIN_SETBACK = 10.0      # 山体与道路的退让距离（m）
 
 transformer = Transformer.from_crs("EPSG:4326", "EPSG:32650", always_xy=True)
 
@@ -40,11 +43,6 @@ ROAD_WIDTH = {
     "motorway_link": 8.0, "trunk_link": 7.0,
     "primary_link": 7.0, "secondary_link": 6.0, "tertiary_link": 5.0,
     "service": 4.0, "road": 7.0,
-}
-
-SITE_VALUES = {
-    "residential", "commercial", "industrial", "construction",
-    "retail", "institutional", "education",
 }
 
 MOUNTAIN_NATURAL = {"wood", "scrub", "heath", "bare_rock"}
@@ -153,13 +151,67 @@ def collect_closed(ways, nodes, rels, match):
     return out
 
 
+# ======================== 通用几何工具 ========================
+
+def _largest_polygon(geom):
+    if geom is None or geom.is_empty:
+        return None
+    if geom.geom_type == "Polygon":
+        return geom
+    if geom.geom_type == "MultiPolygon":
+        return max(geom.geoms, key=lambda g: g.area)
+    if geom.geom_type == "GeometryCollection":
+        ps = [g for g in geom.geoms if g.geom_type == "Polygon"]
+        return max(ps, key=lambda g: g.area) if ps else None
+    return None
+
+
+def _all_polygons(geom):
+    """从任意 shapely 几何体中提取所有 Polygon"""
+    if geom is None or geom.is_empty:
+        return []
+    if geom.geom_type == "Polygon":
+        return [geom]
+    if geom.geom_type == "MultiPolygon":
+        return list(geom.geoms)
+    if geom.geom_type == "GeometryCollection":
+        return [g for g in geom.geoms if g.geom_type == "Polygon"]
+    return []
+
+
+def coords_to_poly(coords):
+    """坐标列表 → 有效 Polygon，失败返回 None"""
+    pts = coords[:-1] if (len(coords) > 1 and coords[0] == coords[-1]) else coords
+    if len(pts) < 3:
+        return None
+    try:
+        poly = Polygon(pts)
+        if not poly.is_valid:
+            poly = make_valid(poly)
+        poly = _largest_polygon(poly)
+        if poly is None or poly.is_empty or poly.area < 1.0:
+            return None
+        return poly
+    except Exception:
+        return None
+
+
+def poly_to_dxf_pts(poly):
+    """Polygon → 去除闭合尾点的坐标列表，用于 LWPOLYLINE"""
+    pts = list(poly.exterior.coords)
+    if len(pts) > 1 and pts[0] == pts[-1]:
+        pts = pts[:-1]
+    return pts
+
+
 # ======================== 道路 buffer+union ========================
 
-def build_road_boundaries(ways, nodes):
+def build_road_union(ways, nodes):
     """
-    所有道路中心线 → buffer 成面域 → unary_union 合并
-    → 提取合并后的外边界和内环，作为干净的道路双线。
-    交叉口自然融合，无毛刺断线。
+    所有道路中心线 → buffer → unary_union。
+    返回 (merged_polygon, boundary_rings)。
+    merged_polygon 用于后续对建筑/山体做 difference。
+    boundary_rings 过滤掉碎片后用于绘制道路双线。
     """
     road_polys = []
     hw_counts = defaultdict(int)
@@ -192,91 +244,91 @@ def build_road_boundaries(ways, nodes):
     if not merged.is_valid:
         merged = make_valid(merged)
 
+    # 提取边界环，过滤碎片
     boundaries = []
-    polys = []
-    if merged.geom_type == "Polygon":
-        polys = [merged]
-    elif merged.geom_type == "MultiPolygon":
-        polys = list(merged.geoms)
-
-    for poly in polys:
-        boundaries.append(list(poly.exterior.coords))
+    skipped = 0
+    for poly in _all_polygons(merged):
+        ring_coords = list(poly.exterior.coords)
+        ring_poly = Polygon(ring_coords)
+        if ring_poly.area < MIN_ROAD_RING_AREA:
+            skipped += 1
+            continue
+        boundaries.append(ring_coords)
         for ring in poly.interiors:
-            boundaries.append(list(ring.coords))
+            interior_coords = list(ring.coords)
+            interior_poly = Polygon(interior_coords)
+            if interior_poly.area < MIN_ROAD_RING_AREA:
+                skipped += 1
+                continue
+            boundaries.append(interior_coords)
 
-    print(f"  合并后边界线: {len(boundaries)} 条 (外环+内环)")
-    return boundaries
+    print(f"  合并后边界线: {len(boundaries)} 条  (过滤碎片: {skipped})")
+    return merged, boundaries
 
 
-# ======================== 建筑清洗 ========================
+# ======================== 建筑/山体 与道路做差集 ========================
 
-def clean_building_coords(coords):
-    """确保建筑轮廓是有效的闭合多边形，修复自交"""
-    if coords[0] == coords[-1]:
-        pts = coords[:-1]
+def clip_features_by_road(features, road_union, min_area, setback, label):
+    """
+    将道路面域膨胀 setback 距离后，对每个要素做 difference，
+    使要素与道路边线保持指定间距。
+    """
+    if setback > 0:
+        expanded = road_union.buffer(setback, join_style="mitre", mitre_limit=2.0)
+        if not expanded.is_valid:
+            expanded = make_valid(expanded)
     else:
-        pts = coords
-    if len(pts) < 3:
-        return None
-    try:
-        poly = Polygon(pts)
-        if not poly.is_valid:
-            poly = make_valid(poly)
-        poly = _largest_polygon(poly)
-        if poly is None or poly.is_empty or poly.area < 1.0:
-            return None
-        return list(poly.exterior.coords)
-    except Exception:
-        return None
+        expanded = road_union
 
+    clipped = []
+    clip_count = 0
+    drop_count = 0
 
-def _largest_polygon(geom):
-    if geom is None or geom.is_empty:
-        return None
-    if geom.geom_type == "Polygon":
-        return geom
-    if geom.geom_type == "MultiPolygon":
-        return max(geom.geoms, key=lambda g: g.area)
-    if geom.geom_type == "GeometryCollection":
-        ps = [g for g in geom.geoms if g.geom_type == "Polygon"]
-        return max(ps, key=lambda g: g.area) if ps else None
-    return None
+    for feat in features:
+        poly = coords_to_poly(feat["coords"])
+        if poly is None:
+            continue
+
+        if poly.intersects(expanded):
+            try:
+                diff = poly.difference(expanded)
+                if diff.is_empty:
+                    drop_count += 1
+                    continue
+                result = _largest_polygon(diff)
+                if result is None or result.area < min_area:
+                    drop_count += 1
+                    continue
+                clip_count += 1
+                clipped.append({"poly": result, "tags": feat["tags"]})
+            except Exception:
+                clipped.append({"poly": poly, "tags": feat["tags"]})
+        else:
+            clipped.append({"poly": poly, "tags": feat["tags"]})
+
+    print(f"  {label}: {len(clipped)} 个  (裁剪: {clip_count}, 删除: {drop_count})")
+    return clipped
 
 
 # ======================== DXF 写入 ========================
 
-def write_dxf(road_bounds, sites, buildings, mountains, path):
+def write_dxf(road_bounds, buildings, mountains, path):
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()
 
     doc.layers.add("ROAD", color=7)
-    doc.layers.add("SITE", color=2)
     doc.layers.add("BUILDING", color=3)
     doc.layers.add("MOUNTAIN", color=94)
 
     # --- 山体 ---
     mt_n = 0
     for feat in mountains:
-        pts = clean_building_coords(feat["coords"])
-        if pts is None:
+        pts = poly_to_dxf_pts(feat["poly"])
+        if len(pts) < 3:
             continue
-        if pts[0] == pts[-1]:
-            pts = pts[:-1]
         pl = msp.add_lwpolyline(pts, dxfattribs={"layer": "MOUNTAIN"})
         pl.close()
         mt_n += 1
-
-    # --- 场地地块 ---
-    site_n = 0
-    for feat in sites:
-        pts = clean_building_coords(feat["coords"])
-        if pts is None:
-            continue
-        if pts[0] == pts[-1]:
-            pts = pts[:-1]
-        pl = msp.add_lwpolyline(pts, dxfattribs={"layer": "SITE"})
-        pl.close()
-        site_n += 1
 
     # --- 道路边界 ---
     road_n = 0
@@ -290,26 +342,15 @@ def write_dxf(road_bounds, sites, buildings, mountains, path):
         pl.close()
         road_n += 1
 
-    # --- 建筑（轮廓 + 实心填充） ---
+    # --- 建筑（仅轮廓 + 高度标注）---
     bldg_n = 0
     for feat in buildings:
-        pts = clean_building_coords(feat["coords"])
-        if pts is None:
-            continue
-        if pts[0] == pts[-1]:
-            pts = pts[:-1]
+        pts = poly_to_dxf_pts(feat["poly"])
         if len(pts) < 3:
             continue
 
         pl = msp.add_lwpolyline(pts, dxfattribs={"layer": "BUILDING"})
         pl.close()
-
-        hatch = msp.add_hatch(dxfattribs={"layer": "BUILDING"})
-        hatch.set_solid_fill(color=3)
-        hatch.paths.add_polyline_path(
-            [(p[0], p[1]) for p in pts],
-            is_closed=True,
-        )
 
         tags = feat["tags"]
         height = get_height(tags)
@@ -335,8 +376,7 @@ def write_dxf(road_bounds, sites, buildings, mountains, path):
     doc.saveas(path)
     print(f"\n输出: {path}")
     print(f"  ROAD     : {road_n} 条闭合边界")
-    print(f"  SITE     : {site_n} 个地块")
-    print(f"  BUILDING : {bldg_n} 个建筑 (含填充)")
+    print(f"  BUILDING : {bldg_n} 个建筑")
     print(f"  MOUNTAIN : {mt_n} 个山体")
 
 
@@ -344,29 +384,29 @@ def write_dxf(road_bounds, sites, buildings, mountains, path):
 
 def main():
     print("=" * 60)
-    print("  OSM → DXF  SU建模精简版")
-    print("  ROAD / SITE / BUILDING / MOUNTAIN")
+    print("  OSM → DXF  SU建模精简版 v3")
+    print("  ROAD / BUILDING / MOUNTAIN")
     print("=" * 60)
 
     nodes, ways, rels = parse_osm(OSM_FILE)
     print()
 
-    road_bounds = build_road_boundaries(ways, nodes)
+    road_union, road_bounds = build_road_union(ways, nodes)
 
-    sites = collect_closed(ways, nodes, rels,
-                           lambda t: t.get("landuse") in SITE_VALUES)
-    print(f"  场地地块: {len(sites)}")
+    raw_buildings = collect_closed(ways, nodes, rels,
+                                   lambda t: "building" in t)
+    print(f"  原始建筑: {len(raw_buildings)}")
+    buildings = clip_features_by_road(raw_buildings, road_union,
+                                      MIN_BUILDING_AREA, BUILDING_SETBACK, "建筑裁剪后")
 
-    buildings = collect_closed(ways, nodes, rels,
-                               lambda t: "building" in t)
-    print(f"  建筑: {len(buildings)}")
+    raw_mountains = collect_closed(ways, nodes, rels,
+                                    lambda t: (t.get("natural") in MOUNTAIN_NATURAL
+                                               or t.get("landuse") in MOUNTAIN_LANDUSE))
+    print(f"  原始山体: {len(raw_mountains)}")
+    mountains = clip_features_by_road(raw_mountains, road_union,
+                                       MIN_MOUNTAIN_AREA, MOUNTAIN_SETBACK, "山体裁剪后")
 
-    mountains = collect_closed(ways, nodes, rels,
-                                lambda t: (t.get("natural") in MOUNTAIN_NATURAL
-                                           or t.get("landuse") in MOUNTAIN_LANDUSE))
-    print(f"  山体: {len(mountains)}")
-
-    write_dxf(road_bounds, sites, buildings, mountains, OUT_DXF)
+    write_dxf(road_bounds, buildings, mountains, OUT_DXF)
     print("\n完成!")
 
 
